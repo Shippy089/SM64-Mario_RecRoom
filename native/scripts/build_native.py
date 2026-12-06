@@ -2,8 +2,9 @@
 
     python build_native.py --source <libsm64 checkout> --zig <zig.exe> --output <dll>
 
-Nothing is downloaded and the checkout is not changed. The overlays edit copies of a few libsm64 files; each edit needs an
-exact anchor, so a wrong libsm64 commit stops the build instead of giving a different library.
+The checkout is not changed. Authenticated files are copied to an empty staging directory, where the authenticated upstream
+importer downloads the pinned Mario model sources. The overlays edit staged copies; each edit needs an exact anchor, so a wrong
+libsm64 commit stops the build instead of giving a different library.
 """
 import argparse
 import hashlib
@@ -11,8 +12,10 @@ import json
 import os
 import pathlib
 import re
+import shutil
 import subprocess
 import sys
+import tempfile
 
 # --- authorship watermark (benign) ---
 # Obfuscated credit for THIS project's author, XOR'd with 0x5a so a
@@ -28,6 +31,8 @@ NATIVE = HERE.parent
 OVERLAY_POSE = NATIVE / "body-fit" / "native-pose"
 OVERLAY_CARRY = NATIVE / "body-fit" / "native-carry"
 MANIFEST = NATIVE / "libsm64-source.json"
+SOURCE_FOLDERS = ["src", "src/decomp", "src/decomp/engine", "src/decomp/include/PR", "src/decomp/game",
+                  "src/decomp/pc", "src/decomp/pc/audio", "src/decomp/mario", "src/decomp/tools", "src/decomp/audio"]
 
 
 def fail(message):
@@ -52,7 +57,7 @@ def replace_once(text, before, after):
 
 
 def check_source(source):
-    """Compares the checkout with the file list recorded for the expected commit."""
+    """Authenticates every checkout file that may be copied into the controlled build tree."""
     manifest = json.loads(MANIFEST.read_text(encoding="utf-8"))
     problems = []
     for relative, expected in manifest["files"].items():
@@ -64,10 +69,29 @@ def check_source(source):
     if problems:
         fail("the libsm64 checkout is not commit %s (%d difference(s), first: %s)"
              % (manifest["commit"], len(problems), problems[0]))
-    for generated in ("geo.inc.c", "geo.inc.h", "model.inc.c", "model.inc.h"):
-        if not (source / "src" / "decomp" / "mario" / generated).is_file():
-            fail("src/decomp/mario/%s is missing. Run `python import-mario-geo.py` inside the libsm64 checkout "
-                 "(libsm64's own step; it downloads the Mario model from the n64decomp/sm64 repository)." % generated)
+    return manifest
+
+
+def stage_source(source, destination, manifest):
+    """Copies only authenticated inputs, then regenerates Mario sources without consulting checkout-generated files."""
+    for relative in manifest["files"]:
+        target = destination / relative
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(source / relative, target)
+
+    producer = manifest["generated"]["producer"]
+    check_source(destination)  # Authenticate the exact staged bytes before executing the copied producer.
+    if manifest["generated"]["commit"] not in read_text(destination / producer):
+        fail("the authenticated Mario source importer does not pin " + manifest["generated"]["commit"])
+    print("Importing pinned Mario model sources with %s ..." % producer)
+    run = subprocess.run([sys.executable, "-I", producer], cwd=destination, capture_output=True)
+    if run.returncode != 0:
+        detail = run.stderr.decode("utf-8", errors="replace").strip()
+        fail("the authenticated Mario source importer failed" + (": " + detail if detail else ""))
+    check_source(destination)  # The importer may create only the separately allowlisted generated outputs.
+    for relative in manifest["generated"]["files"]:
+        if not (destination / relative).is_file():
+            fail("the authenticated Mario source importer did not create " + relative)
 
 
 # 1. body-part provenance in gfx_adapter.c
@@ -623,15 +647,25 @@ def ctl_room_overlay(source):
 """)
 
 
-def source_files(source):
-    """Every .c file the library is made of, in the same folder order as libsm64's Makefile."""
-    folders = ["src", "src/decomp", "src/decomp/engine", "src/decomp/include/PR", "src/decomp/game", "src/decomp/pc",
-               "src/decomp/pc/audio", "src/decomp/mario", "src/decomp/tools", "src/decomp/audio"]
+def source_files(source, manifest, generated_required=True):
+    """Returns the authenticated compiler allowlist and rejects other direct C inputs."""
+    generated = set(manifest["generated"]["files"])
+    authenticated = set(manifest["files"]) | generated
     files = []
-    for folder in folders:
+    for folder in SOURCE_FOLDERS:
+        expected = sorted((relative for relative in authenticated
+                           if pathlib.PurePosixPath(relative).parent.as_posix() == folder and relative.endswith(".c")),
+                          key=str.lower)
         directory = source / folder
-        if directory.is_dir():
-            files += [folder + "/" + n for n in sorted(os.listdir(directory), key=str.lower) if n.endswith(".c")]
+        actual = [] if not directory.is_dir() else [folder + "/" + name for name in os.listdir(directory) if name.endswith(".c")]
+        unexpected = sorted(set(actual) - set(expected), key=str.lower)
+        missing = sorted((set(expected) - set(actual)) if generated_required else
+                         (set(expected) - set(actual) - generated), key=str.lower)
+        if unexpected:
+            fail("unexpected C source outside the authenticated build allowlist: " + unexpected[0])
+        if missing:
+            fail("authenticated C source missing from the build: " + missing[0])
+        files += expected
     return files
 
 
@@ -642,17 +676,23 @@ def main():
     parser.add_argument("--output", required=True, help="where to write sm64-mario.dll")
     args = parser.parse_args()
 
-    source = pathlib.Path(args.source).resolve()
+    selected_source = pathlib.Path(args.source).resolve()
     zig = pathlib.Path(args.zig).resolve()
     output = pathlib.Path(args.output).resolve()
     work = NATIVE / ".cache" / "build"
-    if not (source / "src" / "libsm64.c").is_file():
-        fail("%s is not a libsm64 checkout (src/libsm64.c not found)" % source)
+    if not (selected_source / "src" / "libsm64.c").is_file():
+        fail("%s is not a libsm64 checkout (src/libsm64.c not found)" % selected_source)
     if not zig.is_file():
         fail("zig not found: %s" % zig)
-    check_source(source)
+    manifest = check_source(selected_source)
+    source_files(selected_source, manifest, generated_required=False)
 
-    (work / "pose").mkdir(parents=True, exist_ok=True)
+    work.mkdir(parents=True, exist_ok=True)
+    staged = tempfile.TemporaryDirectory(prefix="libsm64-", dir=work)
+    source = pathlib.Path(staged.name)
+    stage_source(selected_source, source, manifest)
+
+    (work / "pose").mkdir(exist_ok=True)
     (work / "silent").mkdir(exist_ok=True)
     (work / "carry").mkdir(exist_ok=True)
     (work / "audio").mkdir(exist_ok=True)
@@ -691,8 +731,9 @@ def main():
         "src/load_anim_data.c": work / "audio" / "load_anim_data.c",
         "src/decomp/audio/heap.c": work / "audio" / "heap.c",
     }
-    files = [str(replacements[f]) if f in replacements else f for f in source_files(source)]
-    missing = [f for f in replacements if f not in source_files(source)]
+    authenticated_sources = source_files(source, manifest)
+    files = [str(replacements[f]) if f in replacements else f for f in authenticated_sources]
+    missing = [f for f in replacements if f not in authenticated_sources]
     if missing:
         fail("expected source file not in the build: " + missing[0])
     output.parent.mkdir(parents=True, exist_ok=True)
@@ -709,6 +750,7 @@ def main():
     run = subprocess.run([str(zig), *compile_args], cwd=source, env=env, capture_output=True, creationflags=flags)
     (work / "build.stdout.txt").write_bytes(run.stdout)
     (work / "build.stderr.txt").write_bytes(run.stderr)
+    staged.cleanup()
     if run.returncode != 0:
         sys.stderr.write(run.stderr.decode(errors="replace")[-8000:])
         fail("the compiler failed (exit %d); full output in %s" % (run.returncode, work / "build.stderr.txt"))

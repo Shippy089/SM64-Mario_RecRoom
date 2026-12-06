@@ -20,10 +20,8 @@ native library. Include it when you report a problem. `NOTICE.txt` lists what is
 ```
 git clone https://github.com/libsm64/libsm64.git native/libsm64
 git -C native/libsm64 checkout fd11813208272b4271d92bd92feb8f3fdbe61be5
-cd native/libsm64
-python import-mario-geo.py
-cd ../..
 ```
 
 After that, the launcher's Set up builds `dist/native/sm64-mario.dll` from it. Before building, it compares the checkout with
-`native/libsm64-source.json`.
+`native/libsm64-source.json`, copies only authenticated inputs to a temporary tree, and runs the authenticated
+`import-mario-geo.py` there to fetch the pinned Mario model. The selected checkout is not changed.
