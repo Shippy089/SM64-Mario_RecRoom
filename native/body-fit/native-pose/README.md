@@ -70,8 +70,9 @@ are only updated after all the checks that run after the step succeed.
 
 `native/build.ps1` (`scripts/build_native.py`) builds it. It applies this overlay to a copy of the libsm64 sources, together with
 the gfx, silent-audio and carry overlays, and compiles one `sm64-mario.dll`. First it compares the checkout with the recorded
-file hashes (`native/libsm64-source.json`). Every overlay edit has an exact anchor. So a different libsm64 commit stops the build
-instead of producing a different library.
+file hashes (`native/libsm64-source.json`), copies only those files to an empty staging tree, and regenerates the pinned Mario
+sources there. The compiler input list comes from that manifest. Every overlay edit has an exact anchor. So a different libsm64
+commit or an unexpected C input stops the build instead of producing a different library.
 
 ## ROM hack data (2.00)
 
